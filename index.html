@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cheapest 3 hours: German power prices</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --bar: #c2c2c2; --best: #257de0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+      --grid: #303030; --axis: #474747; --bar: #5c5c5c; --best: #338ced;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 16px 48px; }
+  h1 { font-size: 16px; font-weight: 600; margin: 0; }
+  #date { color: var(--ink-2); margin: 0 0 24px; }
+  #notice { background: var(--surface); border: 1px solid var(--axis); border-radius: 8px;
+            padding: 12px 16px; margin: 0 0 24px; }
+  #notice button { font: inherit; margin-left: 8px; }
+  #window { font-size: clamp(36px, 9vw, 56px); font-weight: 600; line-height: 1.1; margin: 4px 0 8px; }
+  #bestLabel, #detail { margin: 0; color: var(--ink-2); }
+  #detail strong { color: var(--ink); }
+  figure { background: var(--surface); border-radius: 8px; margin: 24px 0 16px; padding: 16px; position: relative; }
+  figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px;
+               font-size: 14px; color: var(--ink-2); margin-bottom: 8px; }
+  .key::before { content: ""; display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+                 background: var(--best); margin-right: 6px; vertical-align: -1px; }
+  svg { display: block; width: 100%; height: 300px; }
+  svg text { fill: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .grid { stroke: var(--grid); } .zero { stroke: var(--axis); }
+  .bar { fill: var(--bar); } .best .bar { fill: var(--best); }
+  .hour { outline: none; }
+  .hour:hover .bar { opacity: .75; }
+  .hour:focus-visible .hit { stroke: var(--ink); stroke-width: 2; }
+  #tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--surface);
+         border-radius: 6px; padding: 6px 10px; font-size: 13px; line-height: 1.35; white-space: nowrap; }
+  #tip strong { display: block; font-size: 15px; }
+  table { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 24px 4px 0; border-bottom: 1px solid var(--grid); font-size: 14px; }
+  th:first-child, td:first-child { text-align: left; }
+  tr.best td { font-weight: 600; }
+  footer, summary { font-size: 14px; color: var(--ink-2); }
+  summary { cursor: pointer; }
+  footer { margin-top: 24px; }
+  a { color: inherit; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>German day-ahead power prices</h1>
+  <p id="date">Loading prices…</p>
+  <div id="notice" role="status" hidden></div>
+  <div id="content" hidden>
+    <p id="bestLabel"></p>
+    <p id="window"></p>
+    <p id="detail"></p>
+    <figure>
+      <figcaption><span>Price per hour, €/MWh</span><span class="key">Cheapest 3 hours in a row</span></figcaption>
+      <svg id="chart" role="group" aria-label="Bar chart of hourly prices"></svg>
+      <div id="tip" hidden></div>
+    </figure>
+    <details>
+      <summary>Show as table</summary>
+      <table>
+        <thead><tr><th scope="col">Hour</th><th scope="col">€/MWh</th><th scope="col">ct/kWh</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </details>
+  </div>
+  <footer>Wholesale prices, before grid fees, taxes and supplier markup. All times are German time.
+    Data: <a href="https://www.awattar.de/services/api">aWATTar API</a>.</footer>
+</main>
+<script>
+const RUN_HOURS = 3;
+const HOUR = 3600e3;
+const API = "https://api.awattar.de/v1/marketdata";
+const TZ = "Europe/Berlin";
+const $ = id => document.getElementById(id);
+
+const hourOf = t => Number(new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" }).format(t));
+const clock = t => new Intl.DateTimeFormat("en-GB", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(t);
+const longDate = t => new Intl.DateTimeFormat("en-GB", { timeZone: TZ, weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(t);
+const range = (a, b) => `${clock(a)}–${clock(b) === "00:00" ? "24:00" : clock(b)}`;
+const num = (v, d) => v.toLocaleString("en-GB", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+// Midnight in Germany, `offset` days from today, as a timestamp. Works on clock-change days.
+function berlinMidnight(offset, now = Date.now()) {
+  const [y, m, d] = new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" })
+    .format(now).split("-").map(Number);
+  const utc = Date.UTC(y, m - 1, d + offset);
+  return utc - hourOf(utc) * HOUR;
+}
+
+async function fetchDay(offset) {
+  const start = berlinMidnight(offset), end = berlinMidnight(offset + 1);
+  const res = await fetch(`${API}?start=${start}&end=${end}`);
+  if (!res.ok) throw new Error(`the price service answered with status ${res.status}`);
+  const hours = (await res.json()).data
+    .map(d => ({ start: d.start_timestamp, end: d.end_timestamp, price: d.marketprice }))
+    .filter(h => h.start >= start && h.start < end)
+    .sort((a, b) => a.start - b.start);
+  // A partly published day could give a wrong answer, so treat it as not available.
+  return hours.length === (end - start) / HOUR ? hours : null;
+}
+
+// Cheapest run of consecutive hours starting at or after `from`.
+function cheapestBlock(hours, n, from = -Infinity) {
+  let best = null;
+  for (let i = 0; i + n <= hours.length; i++) {
+    if (hours[i].start < from) continue;
+    const avg = hours.slice(i, i + n).reduce((s, h) => s + h.price, 0) / n;
+    if (!best || avg < best.avg) best = { i, n, avg, start: hours[i].start, end: hours[i + n - 1].end };
+  }
+  return best;
+}
+
+let shown = null;
+
+async function load() {
+  try {
+    let isTomorrow = true;
+    let hours = await fetchDay(1);
+    if (!hours) { isTomorrow = false; hours = await fetchDay(0); }
+    if (!hours) throw new Error("the price service returned no complete day");
+    shown = { hours, isTomorrow, best: cheapestBlock(hours, RUN_HOURS, isTomorrow ? undefined : Date.now()) };
+    render();
+  } catch (err) {
+    const reason = err instanceof TypeError ? "the price service could not be reached" : err.message;
+    notice(`Couldn't load prices: ${reason}.`, true);
+    if (!shown) $("date").textContent = "";
+  }
+}
+
+function notice(text, retry) {
+  $("notice").hidden = !text;
+  $("notice").textContent = text || "";
+  if (retry) {
+    const b = document.createElement("button");
+    b.textContent = "Try again";
+    b.onclick = load;
+    $("notice").append(b);
+  }
+}
+
+function render() {
+  const { hours, isTomorrow, best } = shown;
+  $("content").hidden = false;
+  $("date").textContent = `${isTomorrow ? "Tomorrow" : "Today"}, ${longDate(hours[0].start)}`;
+  notice(isTomorrow ? "" :
+    "Tomorrow's prices aren't out yet, so this shows today. They usually appear in the early afternoon, German time. This page checks every 5 minutes.");
+
+  const dayAvg = hours.reduce((s, h) => s + h.price, 0) / hours.length;
+  $("bestLabel").textContent = best
+    ? `Cheapest time ${isTomorrow ? "tomorrow" : "left today"} for a ${RUN_HOURS}-hour run`
+    : `Fewer than ${RUN_HOURS} full hours are left today`;
+  $("window").textContent = best ? range(best.start, best.end) : "";
+  $("detail").replaceChildren();
+  if (best) {
+    const s = document.createElement("strong");
+    s.textContent = `${num(best.avg, 2)} €/MWh on average`;
+    $("detail").append(s, ` (${num(best.avg / 10, 1)} ct/kWh). The whole-day average is ${num(dayAvg, 2)} €/MWh.`);
+  }
+
+  $("rows").replaceChildren(...hours.map((h, i) => {
+    const tr = document.createElement("tr");
+    if (inBest(i)) tr.className = "best";
+    for (const v of [range(h.start, h.end), num(h.price, 2), num(h.price / 10, 2)]) tr.insertCell().textContent = v;
+    return tr;
+  }));
+  draw();
+}
+
+const inBest = i => { const b = shown.best; return !!b && i >= b.i && i < b.i + b.n; };
+
+function niceStep(span) {
+  const raw = span / 4, p = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map(k => k * p).find(s => s >= raw);
+}
+
+function el(name, attrs, parent) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", name);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  parent.append(e);
+  return e;
+}
+
+function draw() {
+  const { hours } = shown, svg = $("chart");
+  const W = svg.clientWidth, H = 300, L = 40, T = 24, B = 24;
+  if (!W) return;
+  svg.replaceChildren();
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  $("tip").hidden = true;
+
+  const prices = hours.map(h => h.price);
+  const lo0 = Math.min(0, ...prices), hi0 = Math.max(0, ...prices);
+  const step = niceStep(hi0 - lo0 || 1);
+  const lo = Math.floor(lo0 / step) * step, hi = Math.ceil(hi0 / step) * step || step;
+  const y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const band = (W - L) / hours.length, bw = Math.min(24, band - 2);
+
+  for (let k = Math.round(lo / step); k <= Math.round(hi / step); k++) {
+    const v = k * step;
+    el("line", { x1: L, x2: W, y1: y(v), y2: y(v), class: v === 0 ? "zero" : "grid" }, svg);
+    el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, svg).textContent = +v.toFixed(2);
+  }
+
+  hours.forEach((h, i) => {
+    const x = L + i * band, bx = x + (band - bw) / 2, y0 = y(0), y1 = y(h.price);
+    const r = Math.min(4, Math.abs(y1 - y0), bw / 2), s = h.price >= 0 ? 1 : -1;
+    const g = el("g", { class: "hour" + (inBest(i) ? " best" : ""), tabindex: 0, role: "img",
+      "aria-label": `${range(h.start, h.end)}, ${num(h.price, 2)} euros per megawatt hour${inBest(i) ? ", in the cheapest block" : ""}` }, svg);
+    el("rect", { class: "hit", x, y: T, width: band, height: H - T - B, fill: "transparent" }, g);
+    el("path", { class: "bar", d: `M${bx},${y0}V${y1 + s * r}Q${bx},${y1} ${bx + r},${y1}H${bx + bw - r}Q${bx + bw},${y1} ${bx + bw},${y1 + s * r}V${y0}Z` }, g);
+    const show = () => tip(h, x + band / 2, Math.min(y0, y1));
+    const hide = () => { $("tip").hidden = true; };
+    g.addEventListener("pointerenter", show); g.addEventListener("focus", show);
+    g.addEventListener("pointerleave", hide); g.addEventListener("blur", hide);
+    const hr = hourOf(h.start);
+    if (hr % (W < 520 ? 6 : 3) === 0)
+      el("text", { x: x + band / 2, y: H - 6, "text-anchor": "middle" }, svg).textContent = String(hr).padStart(2, "0");
+  });
+}
+
+function tip(h, x, top) {
+  const t = $("tip"), svg = $("chart");
+  const s = document.createElement("strong");
+  s.textContent = `${num(h.price, 2)} €/MWh`;
+  t.replaceChildren(s, range(h.start, h.end));
+  t.hidden = false;
+  const box = svg.getBoundingClientRect(), fig = svg.parentElement.getBoundingClientRect();
+  const px = box.left - fig.left + x - t.offsetWidth / 2;
+  t.style.left = Math.max(4, Math.min(fig.width - t.offsetWidth - 4, px)) + "px";
+  t.style.top = Math.max(4, box.top - fig.top + top - t.offsetHeight - 8) + "px";
+}
+
+new ResizeObserver(() => shown && draw()).observe($("chart"));
+load();
+setInterval(load, 5 * 60e3);
+</script>
+</body>
+</html>
